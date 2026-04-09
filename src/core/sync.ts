@@ -11,6 +11,8 @@
  *   pathToSlug()  →  convert file paths to page slugs
  */
 
+export { pathToSlug } from './slug-utils.ts';
+
 export interface SyncManifest {
   added: string[];
   modified: string[];
@@ -94,24 +96,4 @@ export function isSyncable(path: string): boolean {
   if (path.startsWith('ops/')) return false;
 
   return true;
-}
-
-/**
- * Convert a repo-relative file path to a GBrain page slug.
- *
- * Examples:
- *   people/pedro-franceschi.md → people/pedro-franceschi
- *   daily/2026-04-05.md → daily/2026-04-05
- *   notes.md → notes
- */
-export function pathToSlug(filePath: string, repoPrefix?: string): string {
-  // Strip .md extension
-  let slug = filePath.replace(/\.md$/, '');
-  // Normalize separators
-  slug = slug.replace(/\\/g, '/');
-  // Strip leading slash
-  slug = slug.replace(/^\//, '');
-  // Add repo prefix for multi-repo setups
-  if (repoPrefix) slug = `${repoPrefix}/${slug}`;
-  return slug;
 }

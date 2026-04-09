@@ -1,11 +1,20 @@
-import { readdirSync, statSync, existsSync, writeFileSync, readFileSync, unlinkSync } from 'fs';
+import { readdirSync, statSync, existsSync, writeFileSync, readFileSync, unlinkSync, mkdirSync, renameSync, rmdirSync } from 'fs';
 import { execFileSync } from 'child_process';
-import { join, relative } from 'path';
+import { createInterface } from 'readline/promises';
+import { join, relative, dirname } from 'path';
 import { cpus, totalmem, homedir } from 'os';
 import type { BrainEngine } from '../core/engine.ts';
 import { PostgresEngine } from '../core/postgres-engine.ts';
 import { importFile } from '../core/import-file.ts';
 import { loadConfig } from '../core/config.ts';
+import { getFilenameNormalizationProposal } from '../core/slug-utils.ts';
+
+interface PlannedRename {
+  fromAbsolute: string;
+  toAbsolute: string;
+  fromRelative: string;
+  toRelative: string;
+}
 
 function defaultWorkers(): number {
   const cpuCount = cpus().length;
@@ -20,8 +29,10 @@ function defaultWorkers(): number {
 
 export async function runImport(engine: BrainEngine, args: string[]) {
   const noEmbed = args.includes('--no-embed');
-  const fresh = args.includes('--fresh');
+  let fresh = args.includes('--fresh');
   const jsonOutput = args.includes('--json');
+  const autoNormalizeFilenames = args.includes('--normalize-filenames');
+  const disableNormalizePrompt = args.includes('--no-normalize-filenames');
   const workersIdx = args.indexOf('--workers');
   const workersArg = workersIdx !== -1 ? args[workersIdx + 1] : null;
   const workerCount = workersArg ? parseInt(workersArg, 10) : 1;
@@ -31,12 +42,21 @@ export async function runImport(engine: BrainEngine, args: string[]) {
   const dir = args.find((a, i) => !a.startsWith('--') && !flagValues.has(i));
 
   if (!dir) {
-    console.error('Usage: gbrain import <dir> [--no-embed] [--workers N] [--fresh] [--json]');
+    console.error('Usage: gbrain import <dir> [--no-embed] [--workers N] [--fresh] [--json] [--normalize-filenames] [--no-normalize-filenames]');
     process.exit(1);
   }
+  const importDir = dir;
 
-  // Collect all .md files
-  const allFiles = collectMarkdownFiles(dir);
+  let allFiles = collectMarkdownFiles(importDir);
+  const normalizationApplied = await maybeNormalizeFilenames(
+    importDir,
+    allFiles,
+    { autoApply: autoNormalizeFilenames, interactive: !disableNormalizePrompt && process.stdin.isTTY && process.stdout.isTTY },
+  );
+  if (normalizationApplied) {
+    fresh = true;
+    allFiles = collectMarkdownFiles(importDir);
+  }
   console.log(`Found ${allFiles.length} markdown files`);
 
   // Resume from checkpoint if available
@@ -47,7 +67,7 @@ export async function runImport(engine: BrainEngine, args: string[]) {
   if (!fresh && existsSync(checkpointPath)) {
     try {
       const cp = JSON.parse(readFileSync(checkpointPath, 'utf-8'));
-      if (cp.dir === dir && cp.totalFiles === allFiles.length) {
+      if (cp.dir === importDir && cp.totalFiles === allFiles.length) {
         resumeIndex = cp.processedIndex;
         files = allFiles.slice(resumeIndex);
         console.log(`Resuming from checkpoint: skipping ${resumeIndex} already-processed files`);
@@ -81,7 +101,7 @@ export async function runImport(engine: BrainEngine, args: string[]) {
   }
 
   async function processFile(eng: BrainEngine, filePath: string) {
-    const relativePath = relative(dir, filePath);
+    const relativePath = relative(importDir, filePath);
     try {
       const result = await importFile(eng, filePath, relativePath, { noEmbed });
       if (result.status === 'imported') {
@@ -90,6 +110,7 @@ export async function runImport(engine: BrainEngine, args: string[]) {
         importedSlugs.push(result.slug);
       } else {
         skipped++;
+        if (result.status === 'error') errors++;
         if (result.error && result.error !== 'unchanged') {
           console.error(`  Skipped ${relativePath}: ${result.error}`);
         }
@@ -113,9 +134,9 @@ export async function runImport(engine: BrainEngine, args: string[]) {
       if (processed % 100 === 0) {
         try {
           const cpDir = join(homedir(), '.gbrain');
-          if (!existsSync(cpDir)) { const { mkdirSync } = await import('fs'); mkdirSync(cpDir, { recursive: true }); }
+          if (!existsSync(cpDir)) mkdirSync(cpDir, { recursive: true });
           writeFileSync(checkpointPath, JSON.stringify({
-            dir, totalFiles: allFiles.length, processedIndex: resumeIndex + processed,
+            dir: importDir, totalFiles: allFiles.length, processedIndex: resumeIndex + processed,
             timestamp: new Date().toISOString(),
           }));
         } catch { /* non-fatal */ }
@@ -126,6 +147,7 @@ export async function runImport(engine: BrainEngine, args: string[]) {
   if (actualWorkers > 1) {
     // Parallel: create per-worker engine instances with small pool
     const config = loadConfig();
+    if (!config?.database_url) throw new Error('No database_url configured. Run gbrain init first.');
     const workerEngines = await Promise.all(
       Array.from({ length: actualWorkers }, async () => {
         const eng = new PostgresEngine();
@@ -179,18 +201,18 @@ export async function runImport(engine: BrainEngine, args: string[]) {
   // Log the ingest
   await engine.logIngest({
     source_type: 'directory',
-    source_ref: dir,
+    source_ref: importDir,
     pages_updated: importedSlugs,
     summary: `Imported ${imported} pages, ${skipped} skipped, ${chunksCreated} chunks`,
   });
 
   // Import → sync continuity: write sync checkpoint if this is a git repo
   try {
-    if (existsSync(join(dir, '.git'))) {
-      const head = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf-8' }).trim();
+    if (existsSync(join(importDir, '.git'))) {
+      const head = execFileSync('git', ['-C', importDir, 'rev-parse', 'HEAD'], { encoding: 'utf-8' }).trim();
       await engine.setConfig('sync.last_commit', head);
       await engine.setConfig('sync.last_run', new Date().toISOString());
-      await engine.setConfig('sync.repo_path', dir);
+      await engine.setConfig('sync.repo_path', importDir);
     }
   } catch {
     // Not a git repo or git not available, skip checkpoint
@@ -218,4 +240,154 @@ function collectMarkdownFiles(dir: string): string[] {
 
   walk(dir);
   return files.sort();
+}
+
+async function maybeNormalizeFilenames(
+  rootDir: string,
+  files: string[],
+  opts: { autoApply: boolean; interactive: boolean },
+): Promise<boolean> {
+  const plan = buildRenamePlan(rootDir, files);
+
+  if (plan.blocked.length > 0) {
+    console.log(`Cannot normalize ${plan.blocked.length} path(s) automatically due to conflicts:`);
+    for (const blocked of plan.blocked.slice(0, 10)) {
+      console.log(`  ${blocked.fromRelative} -> ${blocked.toRelative} (${blocked.reason})`);
+    }
+    if (plan.blocked.length > 10) {
+      console.log(`  ...and ${plan.blocked.length - 10} more`);
+    }
+  }
+
+  if (plan.renames.length === 0) return false;
+
+  if (opts.autoApply) {
+    applyRenamePlan(rootDir, plan.renames);
+    console.log(`Normalized ${plan.renames.length} filename(s) to match slug conventions before import.`);
+    return true;
+  }
+
+  if (!opts.interactive) {
+    console.log(`Found ${plan.renames.length} non-canonical filename(s). Re-run with --normalize-filenames to rename them automatically:`);
+    printRenamePreview(plan.renames);
+    return false;
+  }
+
+  console.log(`Found ${plan.renames.length} filename(s) that do not match the canonical slug conventions:`);
+  printRenamePreview(plan.renames);
+  console.log('This renames files on disk before import.');
+
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = (await rl.question('Normalize these filenames now? [y/N] ')).trim().toLowerCase();
+    if (answer === 'y' || answer === 'yes') {
+      applyRenamePlan(rootDir, plan.renames);
+      console.log(`Normalized ${plan.renames.length} filename(s) before import.`);
+      return true;
+    }
+  } finally {
+    rl.close();
+  }
+
+  console.log('Continuing without renaming. Existing paths will be imported as-is.');
+  return false;
+}
+
+function buildRenamePlan(
+  rootDir: string,
+  files: string[],
+): {
+  renames: PlannedRename[];
+  blocked: Array<PlannedRename & { reason: string }>;
+} {
+  const proposed: PlannedRename[] = [];
+  for (const filePath of files) {
+    const fromRelative = relative(rootDir, filePath);
+    const proposal = getFilenameNormalizationProposal(fromRelative);
+    if (!proposal) continue;
+    proposed.push({
+      fromAbsolute: filePath,
+      toAbsolute: join(rootDir, ...proposal.toPath.split('/')),
+      fromRelative: proposal.fromPath,
+      toRelative: proposal.toPath,
+    });
+  }
+
+  const grouped = new Map<string, PlannedRename[]>();
+  for (const rename of proposed) {
+    const key = rename.toAbsolute.toLowerCase();
+    const list = grouped.get(key) || [];
+    list.push(rename);
+    grouped.set(key, list);
+  }
+
+  const renames: PlannedRename[] = [];
+  const blocked: Array<PlannedRename & { reason: string }> = [];
+
+  for (const group of grouped.values()) {
+    if (group.length > 1) {
+      for (const rename of group) {
+        blocked.push({ ...rename, reason: 'normalizes to the same target as another file' });
+      }
+      continue;
+    }
+
+    const rename = group[0];
+    if (existsSync(rename.toAbsolute) && !samePathIgnoringCase(rename.fromAbsolute, rename.toAbsolute)) {
+      blocked.push({ ...rename, reason: 'target path already exists' });
+      continue;
+    }
+
+    renames.push(rename);
+  }
+
+  renames.sort((a, b) => a.fromRelative.localeCompare(b.fromRelative));
+  blocked.sort((a, b) => a.fromRelative.localeCompare(b.fromRelative));
+  return { renames, blocked };
+}
+
+function printRenamePreview(renames: PlannedRename[]): void {
+  for (const rename of renames.slice(0, 10)) {
+    console.log(`  ${rename.fromRelative} -> ${rename.toRelative}`);
+  }
+  if (renames.length > 10) {
+    console.log(`  ...and ${renames.length - 10} more`);
+  }
+}
+
+function applyRenamePlan(rootDir: string, renames: PlannedRename[]): void {
+  for (const rename of [...renames].sort((a, b) => b.fromRelative.length - a.fromRelative.length)) {
+    mkdirSync(dirname(rename.toAbsolute), { recursive: true });
+    renamePathSafely(rename.fromAbsolute, rename.toAbsolute);
+    pruneEmptyParents(dirname(rename.fromAbsolute), rootDir);
+  }
+}
+
+function renamePathSafely(fromPath: string, toPath: string): void {
+  if (fromPath === toPath) return;
+
+  if (samePathIgnoringCase(fromPath, toPath)) {
+    const tmpPath = `${toPath}.gbrain-rename-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    renameSync(fromPath, tmpPath);
+    renameSync(tmpPath, toPath);
+    return;
+  }
+
+  renameSync(fromPath, toPath);
+}
+
+function pruneEmptyParents(startDir: string, rootDir: string): void {
+  let current = startDir;
+  while (current.startsWith(rootDir) && current !== rootDir) {
+    try {
+      rmdirSync(current);
+    } catch {
+      break;
+    }
+    current = dirname(current);
+  }
+}
+
+function samePathIgnoringCase(left: string, right: string): boolean {
+  return left.toLowerCase() === right.toLowerCase();
 }
